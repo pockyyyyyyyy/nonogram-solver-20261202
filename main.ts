@@ -47,6 +47,13 @@ const PROBE_MAX_CELLS = 6;
 // Probe when the least ambiguous line has more placements than this;
 // with few placements, whole-line branching is already strong.
 const PROBE_MIN_PLACEMENTS = 8;
+// Full probing (every unknown cell tried both ways, per the published
+// probing method): run once at the root node. After it, a puzzle that
+// still has more than this many unknown cells is out of reach for
+// depth-first search in the remaining budget, so give it up instead of
+// burning the whole wall on it.
+const FULL_PROBE_MAX_PASSES = 4;
+const GIVE_UP_UNKNOWN = 1000;
 
 // ---------------------------------------------------------------------------
 // Puzzle input
@@ -480,6 +487,100 @@ function probe(grid, width, height, rows, cols, budget, branch) {
   return { forced, contradiction: false, bestCell, solvedGrid };
 }
 
+
+// ---------------------------------------------------------------------------
+// Full probing: every unknown cell tried both ways
+//
+// One pass tries every unknown cell filled and empty, each trial running
+// full propagation on a copy. A value that contradicts forces the other;
+// cells both trials agree on are forced too; a trial that completes the
+// grid is the answer. All cells forced in a pass are entailed by the grid
+// as it stood at the start of the pass, so they are applied together and
+// the grid is re-propagated, then passes repeat to a fixed point. This is
+// the published fully-probing method (line solving + probing + backtracking,
+// as in pbnsolve / the tournament solvers): on the 40-50 tier it collapses
+// ~1,900 unknown cells to ~25 in one pass, where line solving alone stalls.
+// ---------------------------------------------------------------------------
+
+function countUnknown(grid) {
+  let n = 0;
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) n++;
+  return n;
+}
+
+function probeFull(grid, width, height, rows, cols, budget) {
+  let bestCell = null;
+  let bestScore = -1;
+  // Passes repeat until a full pass over the unknown cells moves nothing.
+  // The grid is enriched as the pass goes: a trial that contradicts lets
+  // the surviving trial's whole propagated grid be adopted (every cell in
+  // it is entailed once the contradicted value is ruled out), and cells
+  // both trials agree on are set and re-propagated at once, so each later
+  // trial in the same pass already sees the earlier forcing. Probing every
+  // cell against the stale starting grid instead forces almost nothing.
+  for (let moved = true; moved; ) {
+    moved = false;
+    const totalUnknown = countUnknown(grid);
+    if (totalUnknown === 0) return { status: "solved", bestCell };
+    for (let gi = 0; gi < width * height; gi++) {
+      if (grid[gi] !== UNKNOWN) continue;
+      const x = gi % width;
+      const y = (gi / width) | 0;
+      const trials = [];
+      let budgetHit = false;
+      for (const value of [FILLED, EMPTY]) {
+        if (budget.lines > budget.limit) { budgetHit = true; break; }
+        const trial = grid.slice();
+        trial[gi] = value;
+        const res = propagate(trial, width, height, rows, cols, budget, null, [[true, y], [false, x]]);
+        if (res.status === "budget") { budgetHit = true; break; }
+        if (res.status === "contradiction") trials.push({ value, status: "contradiction", unknown: -2, grid: null });
+        else if (res.status === "solved") trials.push({ value, status: "solved", unknown: 0, grid: trial });
+        else trials.push({ value, status: "stalled", unknown: res.unknown, grid: trial });
+      }
+      if (budgetHit) return { status: "budget", bestCell };
+      if (trials.length < 2) return { status: "budget", bestCell };
+      const [a, b] = trials;
+      if (a.status === "contradiction" && b.status === "contradiction") {
+        return { status: "contradiction", bestCell };
+      }
+      if (a.status === "solved") return { status: "solved", solvedGrid: a.grid, bestCell };
+      if (b.status === "solved") return { status: "solved", solvedGrid: b.grid, bestCell };
+      let changed = false;
+      if (a.status === "contradiction") {
+        grid.set(b.grid);
+        changed = true;
+      } else if (b.status === "contradiction") {
+        grid.set(a.grid);
+        changed = true;
+      } else {
+        const dirty = [];
+        for (let j = 0; j < width * height; j++) {
+          if (grid[j] === UNKNOWN && a.grid[j] !== UNKNOWN && a.grid[j] === b.grid[j]) {
+            grid[j] = a.grid[j];
+            dirty.push([true, (j / width) | 0], [false, j % width]);
+            changed = true;
+          }
+        }
+        if (changed) {
+          const prop = propagate(grid, width, height, rows, cols, budget, null, dirty);
+          if (prop.status === "solved") return { status: "solved", bestCell };
+          if (prop.status !== "stalled") return { status: prop.status, bestCell };
+        }
+      }
+      if (changed) moved = true;
+      if (a.status === "stalled" && b.status === "stalled") {
+        const score = Math.min(totalUnknown - a.unknown, totalUnknown - b.unknown);
+        if (score > bestScore) {
+          bestScore = score;
+          bestCell = { x, y, filledFirst: a.unknown <= b.unknown };
+        }
+      }
+    }
+  }
+  return { status: "stalled", bestCell };
+}
+
 // ---------------------------------------------------------------------------
 // Search
 // ---------------------------------------------------------------------------
@@ -501,18 +602,39 @@ function applyPlacement(grid, width, height, branch, starts, clue) {
   }
 }
 
-function search(grid, width, height, rows, cols, budget, cache, initial) {
+function search(grid, width, height, rows, cols, budget, cache, initial, depth = 0) {
   if (budget.lines > budget.limit) return null;
   const prop = propagate(grid, width, height, rows, cols, budget, cache, initial);
   if (prop.status === "contradiction" || prop.status === "budget") return null;
   if (prop.status === "solved") return grid;
+
+  // Root node only: one full-probing pass. It collapses the 40-50 tier to
+  // a handful of unknown cells; a puzzle it leaves with >1000 unknowns
+  // (the 60-70 tier: line solving forces almost nothing there) is given
+  // up at once instead of burning the wall on a hopeless tree.
+  if (depth === 0) {
+    const pr = probeFull(grid, width, height, rows, cols, budget);
+    if (pr.solvedGrid) return pr.solvedGrid;
+    if (pr.status === "contradiction" || pr.status === "budget") return null;
+    if (pr.status === "solved") return grid;
+    if (countUnknown(grid) > GIVE_UP_UNKNOWN) return null;
+    const branch = bestLine(grid, width, height, rows, cols, cache);
+    if (branch === null) return null;
+    if (branch.placements <= MAX_LINE_BRANCH) {
+      return branchLine(grid, width, height, rows, cols, budget, cache, branch, depth);
+    }
+    if (pr.bestCell) {
+      return branchCell(grid, width, height, rows, cols, budget, cache, pr.bestCell, depth);
+    }
+    return branchLine(grid, width, height, rows, cols, budget, cache, branch, depth);
+  }
 
   const branch = bestLine(grid, width, height, rows, cols, cache);
   if (branch === null) return null;
 
   // Whole-line branching is strong while placements are few.
   if (branch.placements <= PROBE_MIN_PLACEMENTS) {
-    return branchLine(grid, width, height, rows, cols, budget, cache, branch);
+    return branchLine(grid, width, height, rows, cols, budget, cache, branch, depth);
   }
 
   // Otherwise probe first: lookahead may force cells for free, and it
@@ -527,13 +649,13 @@ function search(grid, width, height, rows, cols, budget, cache, initial) {
       grid[y * width + x] = v;
       dirty.push([true, y], [false, x]);
     }
-    return search(grid, width, height, rows, cols, budget, cache, dirty);
+    return search(grid, width, height, rows, cols, budget, cache, dirty, depth + 1);
   }
   if (branch.placements <= MAX_LINE_BRANCH) {
-    return branchLine(grid, width, height, rows, cols, budget, cache, branch);
+    return branchLine(grid, width, height, rows, cols, budget, cache, branch, depth);
   }
   if (res.bestCell) {
-    return branchCell(grid, width, height, rows, cols, budget, cache, res.bestCell);
+    return branchCell(grid, width, height, rows, cols, budget, cache, res.bestCell, depth);
   }
   // No probe cell scored (should not happen): fall back to the first
   // unknown cell of the branch line.
@@ -546,10 +668,10 @@ function search(grid, width, height, rows, cols, budget, cache, initial) {
     cx = branch.idx;
     for (let y = 0; y < height; y++) if (grid[y * width + cx] === UNKNOWN) { cy = y; break; }
   }
-  return branchCell(grid, width, height, rows, cols, budget, cache, { x: cx, y: cy, filledFirst: true });
+  return branchCell(grid, width, height, rows, cols, budget, cache, { x: cx, y: cy, filledFirst: true }, depth);
 }
 
-function branchLine(grid, width, height, rows, cols, budget, cache, branch) {
+function branchLine(grid, width, height, rows, cols, budget, cache, branch, depth = 0) {
   const clue = branch.isRow ? rows[branch.idx] : cols[branch.idx];
   const n = branch.isRow ? width : height;
   const cells = new Int8Array(n);
@@ -575,7 +697,7 @@ function branchLine(grid, width, height, rows, cols, budget, cache, branch) {
     } else {
       for (let y = 0; y < height; y++) initial.push([true, y]);
     }
-    const solved = search(next, width, height, rows, cols, budget, cache, initial);
+    const solved = search(next, width, height, rows, cols, budget, cache, initial, depth + 1);
     if (solved) return solved;
     cache.row.set(savedRow);
     cache.col.set(savedCol);
@@ -584,14 +706,14 @@ function branchLine(grid, width, height, rows, cols, budget, cache, branch) {
   return null;
 }
 
-function branchCell(grid, width, height, rows, cols, budget, cache, cell) {
+function branchCell(grid, width, height, rows, cols, budget, cache, cell, depth = 0) {
   const order = cell.filledFirst ? [FILLED, EMPTY] : [EMPTY, FILLED];
   const savedRow = cache.row.slice();
   const savedCol = cache.col.slice();
   for (const value of order) {
     const next = grid.slice();
     next[cell.y * width + cell.x] = value;
-    const solved = search(next, width, height, rows, cols, budget, cache, [[true, cell.y], [false, cell.x]]);
+    const solved = search(next, width, height, rows, cols, budget, cache, [[true, cell.y], [false, cell.x]], depth + 1);
     if (solved) return solved;
     cache.row.set(savedRow);
     cache.col.set(savedCol);

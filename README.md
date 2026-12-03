@@ -28,10 +28,19 @@ Output format (`solution.txt`): one line per row of `#` (filled) and `.`
    dirty-line queue. A fully decided line is verified directly against its
    clue, so a grid is only reported solved when every row *and* every column
    matches.
-2. **Single-cell probing.** When propagation stalls, a cell is tried both
-   ways with full propagation on a copy: a value that contradicts forces the
-   other, and a trial that completes the grid is the answer.
-3. **Depth-first search.** The solver branches on the line with the fewest
+2. **Full probing at the root node.** Every unknown cell is tried both ways
+   with full propagation on a copy: a value that contradicts forces the
+   other, cells both trials agree on are forced too, and a trial that
+   completes the grid is the answer. Forcing is applied as the pass goes,
+   so each later trial already sees the earlier forcing — probing every
+   cell against the stale starting grid instead forces almost nothing.
+   On the 40-50 tier this collapses ~1,900 unknown cells to ~25 in one
+   pass, where line solving alone stalls.
+3. **Single-cell probing deeper in the tree.** When propagation stalls
+   below the root, a few cells of the least ambiguous line are tried both
+   ways with full propagation: a value that contradicts forces the other,
+   and a trial that completes the grid is the answer.
+4. **Depth-first search.** The solver branches on the line with the fewest
    consistent placements (enumerated leftmost-first), falling back to the
    best probed cell when every line is highly ambiguous.
 
@@ -40,11 +49,22 @@ tie-breaking, no clock, no randomness. Work is budgeted by a deterministic
 counter of line solves (300,000 per puzzle, 600,000 total for the set), so
 the whole set finishes well inside the 60-second wall budget.
 
+A puzzle the root probe leaves with more than 1,000 unknown cells is
+given up at once: that is the 60-70 tier, where line solving forces almost
+nothing (a 61x66 practice puzzle leaves 4,024 of 4,026 cells unknown) and
+depth-first search with probing burns 1,000,000 line solves in 37 seconds
+without finding a solution, so chasing it would only eat the wall budget
+the other puzzles need.
+
 ## Results
 
-On the competition's practice set it scores **500,000** (solves 5 of 10:
-the four smaller puzzles and one medium one) in about 15 seconds. On two
-further sets drawn from the same generator it scores 500,000 and 600,000.
+On the competition's practice set it scores **600,000** (solves 6 of 10:
+the four smaller puzzles and both 40-50 puzzles) in about 16 seconds.
+On two freshly drawn sets from the same generator it scores 600,000 and
+500,000 (the second set's 45x40 puzzle resists even full probing: the
+reference prober leaves 1,739 cells unknown there, and its own
+probe-at-every-node search needs 2,000,000 line solves, 42 seconds for
+that one puzzle alone — outside the 60-second wall for a set of ten).
 The house baseline (`line-guess`) scores 200,000 on the practice set.
 
 ## Run it
